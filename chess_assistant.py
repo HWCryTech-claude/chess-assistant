@@ -681,37 +681,141 @@ function skip(cls) {
 }
 
 if (kind === "chess.com") {
-  const board = largest(document.querySelectorAll("wc-chess-board, chess-board"));
+  // Новая вёрстка /game/…: wc-chess-board есть, но фигуры часто лежат рядом
+  // (в #board-layout-chessboard), а не внутри тега доски. Тень может отсутствовать.
+  function visualBoard() {
+    const nodes = [...document.querySelectorAll(
+      "wc-chess-board, chess-board, #board-layout-chessboard .board"
+    )];
+    const square = [];
+    for (const n of nodes) {
+      const r = n.getBoundingClientRect();
+      if (r.width > 80 && r.height > 80 && Math.abs(r.width - r.height) < r.width * 0.22) square.push(n);
+    }
+    return largest(square.length ? square : nodes);
+  }
+  const board = visualBoard();
   if (!board) return null;
-  const root = board.shadowRoot || board;
-  let flipped = !!(board.classList.contains("flipped") || board.flipped === true);
   const br = board.getBoundingClientRect();
   const bsq = br.width / 8;
-  let vn = 0, vf = 0;
-  const map = {};
-  for (const el of root.querySelectorAll(".piece")) {
-    const cls = String(typeof el.className === "string" ? el.className : (el.getAttribute("class") || ""));
-    if (skip(cls)) continue;
-    const pm = cls.match(/\b([wb])([pnbrqk])\b/);
-    const sm = cls.match(/\bsquare-(\d)(\d)\b/);
-    if (!pm || !sm) continue;
-    const file = "abcdefgh"[parseInt(sm[1], 10) - 1];
-    if (!file) continue;
-    const key = file + sm[2];
-    if (map[key]) return null;
-    map[key] = pm[1] === "w" ? pm[2].toUpperCase() : pm[2];
-    // где фигура реально стоит на экране -> ориентация доски (надёжнее, чем класс "flipped")
-    const pr = el.getBoundingClientRect();
-    if (pr.width > 0 && bsq > 5) {
-      const cc = Math.floor((pr.left + pr.width / 2 - br.left) / bsq);
-      const rw = Math.floor((pr.top + pr.height / 2 - br.top) / bsq);
-      const f0 = parseInt(sm[1], 10) - 1, r0 = parseInt(sm[2], 10) - 1;
-      if (cc === f0 && rw === 7 - r0) vn++;
-      else if (cc === 7 - f0 && rw === r0) vf++;
+  if (!(bsq > 5)) return null;
+
+  const seen = new Set();
+  const pieces = [];
+  function take(list) {
+    for (const el of list) {
+      if (!el || seen.has(el)) continue;
+      seen.add(el);
+      pieces.push(el);
     }
   }
-  if (Object.keys(map).length < 2) return null;
+  const host = document.querySelector("wc-chess-board, chess-board");
+  if (host) {
+    if (host.shadowRoot) take(host.shadowRoot.querySelectorAll(".piece"));
+    take(host.querySelectorAll(".piece"));
+  }
+  const layout = document.querySelector("#board-layout-chessboard");
+  if (layout) take(layout.querySelectorAll(".piece"));
+  take(board.querySelectorAll(".piece"));
+  if (pieces.length < 2) take(document.querySelectorAll(".piece"));
+
+  function clsOf(el) {
+    return String(typeof el.className === "string" ? el.className : (el.getAttribute("class") || ""));
+  }
+  function identity(el, cls) {
+    let color = null, type = null;
+    const pm = cls.match(/\b([wb])([pnbrqk])\b/i);
+    if (pm) { color = pm[1].toLowerCase(); type = pm[2].toLowerCase(); }
+    const dp = el.getAttribute("data-piece") || el.getAttribute("data-piecetype") || "";
+    const dm = String(dp).match(/([wb])([pnbrqk])/i);
+    if (dm) { color = dm[1].toLowerCase(); type = dm[2].toLowerCase(); }
+    if (!type) {
+      const named = cls.match(/\b(white|black)\b[\s_-]*(pawn|knight|bishop|rook|queen|king)\b/i);
+      if (named) {
+        color = named[1].toLowerCase()[0];
+        type = {pawn:"p", knight:"n", bishop:"b", rook:"r", queen:"q", king:"k"}[named[2].toLowerCase()];
+      }
+    }
+    if (!type) {
+      const bg = (el.style && el.style.backgroundImage) || "";
+      const bm = bg.match(/([wb])([pnbrqk])(?:\.|_|\-)/i);
+      if (bm) { color = bm[1].toLowerCase(); type = bm[2].toLowerCase(); }
+    }
+    if (!color || !type) return null;
+    return {color: color, type: type};
+  }
+  function squareClass(cls) {
+    const sm = cls.match(/\bsquare-(\d)(\d)\b/);
+    if (!sm) {
+      const al = cls.match(/\bsquare-([a-h])([1-8])\b/i);
+      if (!al) return null;
+      const f = al[1].toLowerCase().charCodeAt(0) - 97;
+      return {key: al[1].toLowerCase() + al[2], f: f, r: parseInt(al[2], 10) - 1};
+    }
+    const file = "abcdefgh"[parseInt(sm[1], 10) - 1];
+    return file ? {key: file + sm[2], f: parseInt(sm[1], 10) - 1, r: parseInt(sm[2], 10) - 1} : null;
+  }
+  function inside(el) {
+    const pr = el.getBoundingClientRect();
+    if (pr.width < bsq * 0.35 || pr.height < bsq * 0.35) return null;
+    const cx = pr.left + pr.width / 2, cy = pr.top + pr.height / 2;
+    if (cx < br.left - 2 || cx > br.right + 2 || cy < br.top - 2 || cy > br.bottom + 2) return null;
+    return {cc: Math.floor((cx - br.left) / bsq), rw: Math.floor((cy - br.top) / bsq), pr: pr};
+  }
+
+  const rows = [];
+  for (const el of pieces) {
+    const cls = clsOf(el);
+    if (skip(cls)) continue;
+    const id = identity(el, cls);
+    if (!id) continue;
+    const sq = squareClass(cls);
+    const ds = el.getAttribute("data-square") || "";
+    const dataKey = /^[a-h][1-8]$/i.test(ds) ? ds.toLowerCase() : null;
+    const box = inside(el);
+    if (!sq && !dataKey && !box) continue;
+    rows.push({id: id, sq: sq, dataKey: dataKey, box: box});
+  }
+  if (rows.length < 2) return null;
+
+  let flipped = !!(
+    (host && (host.classList.contains("flipped") || host.flipped === true)) ||
+    board.classList.contains("flipped") || board.flipped === true
+  );
+  let vn = 0, vf = 0;
+  for (const row of rows) {
+    if (!row.sq || !row.box) continue;
+    const cc = row.box.cc, rw = row.box.rw;
+    if (cc === row.sq.f && rw === 7 - row.sq.r) vn++;
+    else if (cc === 7 - row.sq.f && rw === row.sq.r) vf++;
+  }
   if (vn + vf >= 4 && vn !== vf) flipped = vf > vn;
+  if (vn + vf < 4) {
+    const coords = board.querySelectorAll(".coordinate, .coords, [class*='coordinate']");
+    for (const c of coords) {
+      const t = (c.textContent || "").trim();
+      if (t !== "1" && t !== "8") continue;
+      const r = c.getBoundingClientRect();
+      const low = r.top > br.top + br.height * 0.55;
+      flipped = t === "1" ? !low : low;
+      break;
+    }
+  }
+
+  const map = {};
+  for (const row of rows) {
+    let key = row.dataKey || (row.sq && row.sq.key) || null;
+    if (!key && row.box) {
+      const cc = row.box.cc, rw = row.box.rw;
+      if (cc < 0 || cc > 7 || rw < 0 || rw > 7) continue;
+      const file = flipped ? 7 - cc : cc;
+      const rank = flipped ? rw : 7 - rw;
+      key = "abcdefgh"[file] + String(rank + 1);
+    }
+    if (!key || map[key]) continue;
+    map[key] = row.id.color === "w" ? row.id.type.toUpperCase() : row.id.type;
+  }
+  if (Object.keys(map).length < 2) return null;
   return {map: map, flipped: flipped};
 }
 
@@ -1823,11 +1927,18 @@ def make_report(board: chess.Board, our_color: chess.Color) -> None:
 def diagnose(driver) -> str:
     try:
         info = driver.execute_script(
-            "const b=document.querySelector('wc-chess-board, chess-board');"
+            "const b=document.querySelector('wc-chess-board, chess-board, #board-layout-chessboard .board');"
+            "const r=b&&b.getBoundingClientRect();"
+            "const sample=[...document.querySelectorAll('.piece')].slice(0,3)"
+            ".map(p=>String(p.className||'').slice(0,90));"
             "return {url: location.href,"
             " boards: document.querySelectorAll('wc-chess-board, chess-board, cg-board').length,"
             " pieces: document.querySelectorAll('.piece, piece').length,"
-            " shadow: !!(b && b.shadowRoot), iframes: document.querySelectorAll('iframe').length};"
+            " inside: b ? b.querySelectorAll('.piece').length : 0,"
+            " bw: r ? Math.round(r.width) : 0,"
+            " shadow: !!(document.querySelector('wc-chess-board, chess-board')||{}).shadowRoot,"
+            " sample: sample,"
+            " iframes: document.querySelectorAll('iframe').length};"
         )
         return str(info)
     except Exception as exc:  # noqa: BLE001
@@ -1959,13 +2070,29 @@ const b = info(bottom), t = info(top);
 const last = [];
 try {
   if (com) {
-    const board = largest(document.querySelectorAll("wc-chess-board, chess-board"));
+    const nodes = [
+      ...document.querySelectorAll("wc-chess-board, chess-board"),
+      ...document.querySelectorAll("#board-layout-chessboard"),
+    ];
+    const board = largest(nodes) || nodes[0];
     if (board) {
-      const root = board.shadowRoot || board;
-      for (const el of root.querySelectorAll(".highlight")) {
-        const cls = String(typeof el.className === "string" ? el.className : (el.getAttribute("class") || ""));
-        const sm = cls.match(/\bsquare-(\d)(\d)\b/);
-        if (sm) last.push("abcdefgh"[parseInt(sm[1], 10) - 1] + sm[2]);
+      const roots = [];
+      if (board.shadowRoot) roots.push(board.shadowRoot);
+      roots.push(board);
+      const host = document.querySelector("wc-chess-board, chess-board");
+      if (host && host !== board) {
+        if (host.shadowRoot) roots.push(host.shadowRoot);
+        roots.push(host);
+      }
+      const seen = new Set();
+      for (const root of roots) {
+        for (const el of root.querySelectorAll(".highlight")) {
+          if (seen.has(el)) continue;
+          seen.add(el);
+          const cls = String(typeof el.className === "string" ? el.className : (el.getAttribute("class") || ""));
+          const sm = cls.match(/\bsquare-(\d)(\d)\b/);
+          if (sm) last.push("abcdefgh"[parseInt(sm[1], 10) - 1] + sm[2]);
+        }
       }
     }
   } else {
@@ -2083,15 +2210,24 @@ def read_settled(driver, delay: float = 0.12):
 
 
 def find_board_element(driver):
-    selector = "wc-chess-board, chess-board" if CONFIG["site"] == "chess.com" else "cg-board"
+    if CONFIG["site"] == "chess.com":
+        selectors = (
+            "wc-chess-board",
+            "chess-board",
+            "#board-layout-chessboard .board",
+            "#board-layout-chessboard",
+        )
+    else:
+        selectors = ("cg-board",)
     best, area = None, 0
-    for el in driver.find_elements(By.CSS_SELECTOR, selector):
-        try:
-            width, height = el.size["width"], el.size["height"]
-        except Exception:
-            continue
-        if width * height > area and width > 80:
-            best, area = el, width * height
+    for sel in selectors:
+        for el in driver.find_elements(By.CSS_SELECTOR, sel):
+            try:
+                width, height = el.size["width"], el.size["height"]
+            except Exception:
+                continue
+            if width * height > area and width > 80:
+                best, area = el, width * height
     return best
 
 
